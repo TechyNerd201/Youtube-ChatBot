@@ -1,10 +1,11 @@
-import os, cv2, yt_dlp, tempfile, base64
+import os, cv2, yt_dlp, tempfile, base64, asyncio
 from typing import Union
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from PIL import Image
+from concurrent.futures import ThreadPoolExecutor
 
 # YouTube & LangChain Core
 from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled
@@ -17,6 +18,8 @@ from langchain_core.runnables import RunnableParallel, RunnablePassthrough, Runn
 from langchain_core.prompts import PromptTemplate
 from langchain_core.messages import HumanMessage
 from langchain_core.stores import InMemoryStore
+from langchain.storage import LocalFileStore, EncoderBackedStore
+from langchain.load import dumps, loads
 
 # LangChain Retrievers & Transformers
 from langchain_classic.retrievers.multi_query import MultiQueryRetriever
@@ -35,12 +38,13 @@ from app.processors.transcript_processor import TranscriptProcessor
 from app.processors.chapter_processor import ChapterProcessor
 
 
-# Curently i am not using final_retirever bez of free tier quota issues 
+# Background task storage
+background_tasks = {}
+executor = ThreadPoolExecutor(max_workers=4)
 
 logger = get_logger(__name__)
 logger.info("Starting the app")
 load_dotenv()
-
 
 router = APIRouter()
 
@@ -50,6 +54,23 @@ class VideoRequest(BaseModel):
     interval_seconds: int = 30
 
 
+async def run_processor_async(processor_class, video_id, *args):
+    """Run processor in background thread"""
+    loop = asyncio.get_event_loop()
+    processor = processor_class(video_id, *args)
+    return await loop.run_in_executor(executor, processor.process)
+
+async def background_frame_processing(video_id: str):
+    """Background frame processing task"""
+    try:
+        logger.info(f"Starting background frame processing for {video_id}")
+        result = await run_processor_async(FrameProcessor, video_id)
+        logger.info(f"Background frame processing completed for {video_id}")
+        return result
+    except Exception as e:
+        logger.error(f"Background frame processing failed for {video_id}: {e}")
+        return None
+
 @router.post('/ingestion/transcript')
 async def ingestion(request: TranscriptRequest):
     try:
@@ -58,51 +79,51 @@ async def ingestion(request: TranscriptRequest):
         # Validate URL
         url = request.url.strip()
         if not url.startswith("https://www.youtube.com/watch?v="):
-            logger.error(f"Invalid URL: {url}")
             raise ValueError("Invalid YouTube URL")
         
-        # Extract video ID
         video_id = url.split("v=")[1].split("&")[0]
         
-        # Process transcript
-        processor = TranscriptProcessor(video_id)
-        result = processor.process()
-        logger.info("Transcript processing completed")
+        # Process fast components first (parallel)
+        fast_tasks = [
+            run_processor_async(TranscriptProcessor, video_id),
+            run_processor_async(CommentProcessor, video_id),
+            run_processor_async(ChapterProcessor, video_id)
+        ]
         
-        # Fix: Handle both cases - new processing and existing data
-        if result is False:  # Data already exists
-            logger.info("Transcript data already exists, skipping processing")
-            transcript_count = 39  # Or get actual count from existing data
-        elif result is True:  # New data processed
-            transcript_count = 1  # Indicate successful processing
-        else:
-            logger.warning("No transcripts found for the video")
+        # Wait for fast processors to complete
+        transcript_result, comment_result, chapter_result = await asyncio.gather(*fast_tasks)
         
-        # Store the Comments 
-        comment_store = CommentProcessor(video_id)
-        comment_result = comment_store.process()
-        logger.info("Comments processed successfully")
+        # Start frame processing in background (don't wait)
+        frame_task = asyncio.create_task(background_frame_processing(video_id))
+        background_tasks[video_id] = frame_task
         
-        # Store Chapters
-        chapter_processor = ChapterProcessor(video_id)
-        chapter_result = chapter_processor.process()
-        logger.info("Chapters processed successfully")
-        
-        # Store Frames Summary
-        frame_obj = FrameProcessor(video_id)
-        frame_result = frame_obj.process()
-        logger.info("Frames processed successfully")
+        logger.info("Fast processing completed, frame processing started in background")
         
         return JSONResponse({
             'message': 'Ingestion Pipeline completed successfully',
-            'transcript_status': 'existing' if result is False else 'new',
-            'documents_count': transcript_count,
-            'chapters_count': chapter_result
+            'transcript_status': 'processed',
+            'documents_count': transcript_result,
+            'chapters_count': chapter_result,
+            'frame_processing': 'in_progress'
         }, status_code=200)
     
     except Exception as e:
         logger.error(f"Ingestion Pipeline failed: {e}")
-        return JSONResponse({'error': 'Ingestion Pipeline failed'}, status_code=500)
+        return JSONResponse({'error': str(e)}, status_code=500)
+
+@router.get('/frame-status/{video_id}')
+async def check_frame_status(video_id: str):
+    """Check if frame processing is complete"""
+    if video_id in background_tasks:
+        task = background_tasks[video_id]
+        if task.done():
+            result = await task
+            del background_tasks[video_id]  # Clean up
+            return {"status": "completed", "result": result}
+        else:
+            return {"status": "processing"}
+    else:
+        return {"status": "not_found"}
 
 async def formatter(documents):
     return "\n\n".join(doc.page_content for doc in documents)
@@ -120,6 +141,14 @@ async def get_parent_child_retriever(video_id: str, top_k: int = 10):
     
     # Document store for parents (you'll need to implement this in TranscriptProcessor)
     docstore = InMemoryStore()
+    # Use the same persistent store as the processor
+    fs = LocalFileStore("./docstore_cache")
+    docstore = EncoderBackedStore(
+        store=fs,
+        key_encoder_key_func=lambda x: x,
+        value_serializer=dumps,
+        value_deserializer=loads
+    )
     
     # Parent-child retriever
     parent_retriever = ParentDocumentRetriever(
@@ -143,6 +172,7 @@ async def get_parent_child_retriever(video_id: str, top_k: int = 10):
     )
     
     return reranked_retriever
+    return reranked_retriever, llm
 
 # Update the retriever endpoint
 @router.get('/retreiver')
@@ -154,6 +184,7 @@ async def retreiver(request: RetrieverRequest):
 
     # Get parent-child retriever with re-ranking
     retriever = await get_parent_child_retriever(video_id, top_k)
+    retriever, llm = await get_parent_child_retriever(video_id, top_k)
     
     # Enhanced prompt for multi-modal content
     prompt = PromptTemplate.from_template(
