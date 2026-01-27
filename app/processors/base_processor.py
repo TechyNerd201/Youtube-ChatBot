@@ -2,6 +2,7 @@
 from abc import ABC, abstractmethod
 from langchain_chroma import Chroma
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
+import chromadb
 import os
 import logging
 
@@ -27,9 +28,13 @@ class BaseProcessor(ABC):
     
     def store_documents(self, documents):
         try:
+            if not documents:
+                return 0
+            client = chromadb.PersistentClient(path="./chroma_db")
             vector_store = Chroma(
+                client=client,
+                collection_name="youtube_chatbot",
                 embedding_function=self.embedder,
-                persist_directory="./chroma_db"
             )
             vector_store.add_documents(documents)
             return len(documents)
@@ -42,19 +47,19 @@ class BaseProcessor(ABC):
         try:
             logger.info(f"Checking for existing {content_type} data for video {self.video_id}")
             
+            client = chromadb.PersistentClient(path="./chroma_db")
             vector_store = Chroma(
+                client=client,
+                collection_name="youtube_chatbot",
                 embedding_function=self.embedder,
-                persist_directory="./chroma_db"
             )
             
-            collection = vector_store._collection
-            
             # Debug: Check all documents first
-            all_docs = collection.get()
+            all_docs = vector_store.get()
             logger.info(f"Total documents in collection: {len(all_docs['ids'])}")
             
             # Use proper ChromaDB filter syntax with $and and $eq operators
-            results = collection.get(
+            results = vector_store.get(
                 where={
                     "$and": [
                         {"video_id": {"$eq": self.video_id}},

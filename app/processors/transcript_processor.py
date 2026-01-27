@@ -4,12 +4,12 @@ import os
 import logging
 import uuid
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-
-from app.processors.base_processor import BaseProcessor
+from app.storage import global_docstore # IMPORT THE SAME STORE
+from .base_processor import BaseProcessor
+from langchain_chroma import Chroma
 from youtube_transcript_api import YouTubeTranscriptApi
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
-from langchain_chroma import Chroma
 from langchain_core.stores import InMemoryStore
 
 from app.MetadataService import create_chunk_metadata, create_prefix_content
@@ -21,8 +21,8 @@ logger = logging.getLogger(__name__)
 class TranscriptProcessor(BaseProcessor):
     def __init__(self, video_id: str):
         super().__init__(video_id)
-        # logger.info("TranscriptProcessor initialized")
-        self.docstore = InMemoryStore()  # Store parent documents
+        logger.info("TranscriptProcessor initialized")
+        self.docstore = global_docstore  # Store parent documents
 
 
     def extract_data(self):
@@ -32,11 +32,11 @@ class TranscriptProcessor(BaseProcessor):
             yt_obj = YouTubeTranscriptApi()
             transcript = yt_obj.fetch(self.video_id)
             raw_data = transcript.to_raw_data()
-            # logger.info(f"Successfully extracted {len(raw_data)} transcript segments")
+            logger.info(f"Successfully extracted {len(raw_data)} transcript segments")
             return raw_data
 
         except Exception as e:
-            # logger.error(f"Error extracting transcript: {e}")
+            logger.error(f"Error extracting transcript: {e}")
             raise Exception(f"Error extracting transcript: {e}")
 
     def process_transcript_to_parent_child(self, raw_data, parent_chunk_size_sentences=5):
@@ -121,13 +121,13 @@ class TranscriptProcessor(BaseProcessor):
         return parents, children
 
     def store_parent_child_documents(self, parents, children):
-        """Store both parent and child documents"""
         try:
-            # Store parents in docstore
-            for parent in parents:
-                self.docstore.mset([(parent.metadata['parent_id'], parent)])
-            
-            # Store children in vector store
+            # 1. Store the full 'Parent' text in RAM
+            # metadata must have 'parent_id' matching what is in child chunks
+            kv_pairs = [(p.metadata['parent_id'], p) for p in parents]
+            self.docstore.mset(kv_pairs)
+
+            # 2. Store 'Child' chunks in ChromaDB
             vector_store = Chroma(
                 embedding_function=self.embedder,
                 persist_directory="./chroma_db"
@@ -135,9 +135,8 @@ class TranscriptProcessor(BaseProcessor):
             vector_store.add_documents(children)
             
             return len(parents), len(children)
-            
         except Exception as e:
-            logger.error(f"Error storing parent-child documents: {e}")
+            logger.error(f"Storage failed: {e}")
             raise
 
     def process_to_documents(self, raw_data):

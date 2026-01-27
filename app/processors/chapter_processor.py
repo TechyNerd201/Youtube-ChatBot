@@ -20,7 +20,7 @@ class ChapterProcessor(BaseProcessor):
             
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
-                chapters = info.get('chapters', [])
+                chapters = info.get('chapters') or []
                 
             logger.info(f"Found {len(chapters)} chapters")
             return chapters
@@ -65,6 +65,8 @@ class ChapterProcessor(BaseProcessor):
                 
             chapters = self.extract_data()
             documents = self.process_to_documents(chapters)
+            if not documents:
+                return 0
             count = self.store_documents(documents)
             
             logger.info(f"Processed {count} chapter documents")

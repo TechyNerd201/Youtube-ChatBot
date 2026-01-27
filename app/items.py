@@ -1,54 +1,123 @@
-import os, cv2, yt_dlp, tempfile, base64, asyncio
-from typing import Union
-from fastapi import APIRouter
+import os, asyncio
+from typing import Union, List, Dict
+from concurrent.futures import ThreadPoolExecutor
+from fastapi import APIRouter, BackgroundTasks
 from fastapi.responses import JSONResponse
+import chromadb
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from PIL import Image
-from concurrent.futures import ThreadPoolExecutor
-
-# YouTube & LangChain Core
-from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnableParallel, RunnablePassthrough, RunnableLambda
 from langchain_core.prompts import PromptTemplate
-from langchain_core.messages import HumanMessage
 from langchain_core.stores import InMemoryStore
-from langchain.storage import LocalFileStore, EncoderBackedStore
-from langchain.load import dumps, loads
-
-# LangChain Retrievers & Transformers
-from langchain_classic.retrievers.multi_query import MultiQueryRetriever
-from langchain_classic.retrievers.contextual_compression import ContextualCompressionRetriever
-from langchain_classic.retrievers.document_compressors import LLMChainExtractor
-from langchain.retrievers import ParentDocumentRetriever
+from langchain_core.retrievers import BaseRetriever
 from langchain_community.document_transformers import LongContextReorder
 
-# Local Imports
 from logger.logger import get_logger
 from models.models import RetrieverRequest, TranscriptRequest
-from app.MetadataService import create_chunk_metadata, create_prefix_content
+from app.storage import global_docstore # Ensure this is initialized as InMemoryStore()
 from app.processors.comment_processor import CommentProcessor
 from app.processors.fram_processor import FrameProcessor
-from app.processors.transcript_processor import TranscriptProcessor
 from app.processors.chapter_processor import ChapterProcessor
-
-
-# Background task storage
-background_tasks = {}
-executor = ThreadPoolExecutor(max_workers=4)
+from app.processors.transcript_processor import TranscriptProcessor
 
 logger = get_logger(__name__)
-logger.info("Starting the app")
-load_dotenv()
-
 router = APIRouter()
 
+executor = ThreadPoolExecutor()
+background_tasks = {}
 
+# 1. Helper Formatter
+async def formatter(documents):
+    return "\n\n".join(doc.page_content for doc in documents)
+
+# 2. Manual Parent-Child Retriever Class 
+# (Defined before the getter function)
+class ManualParentChildRetriever(BaseRetriever):
+    vectorstore: Chroma
+    docstore: InMemoryStore
+    video_id: str
+    top_k: int
+
+    def _get_relevant_documents(self, query: str) -> List[Document]:
+        # A. Search for small "child" transcript chunks
+        child_docs = self.vectorstore.similarity_search(
+            query, 
+            k=self.top_k,
+            filter={"$and": [{"video_id": self.video_id}, {"type": "transcript_child"}]}
+        )
+
+        # B. Extract unique Parent IDs from child metadata
+        parent_ids = list(set(doc.metadata.get("parent_id") for doc in child_docs if "parent_id" in doc.metadata))
+
+        # C. Fetch full context from Memory Store
+        parent_docs = self.docstore.mget(parent_ids)
+        return [doc for doc in parent_docs if doc is not None]
+
+# 3. Manual Ensemble Retriever (RRF Algorithm)
+class ManualEnsembleRetriever(BaseRetriever):
+    retrievers: List[BaseRetriever]
+    weights: List[float]
+    c: int = 60  
+
+    def _get_relevant_documents(self, query: str) -> List[Document]:
+        all_results = [r.invoke(query) for r in self.retrievers]
+        
+        rrf_score: Dict[str, float] = {}
+        doc_map: Dict[str, Document] = {}
+
+        for i, docs in enumerate(all_results):
+            weight = self.weights[i]
+            for rank, doc in enumerate(docs):
+                doc_id = doc.page_content 
+                doc_map[doc_id] = doc
+                
+                if doc_id not in rrf_score:
+                    rrf_score[doc_id] = 0
+                rrf_score[doc_id] += weight * (1.0 / (rank + self.c))
+
+        sorted_docs = sorted(rrf_score.items(), key=lambda x: x[1], reverse=True)
+        return [doc_map[doc_id] for doc_id, score in sorted_docs]
+
+# 4. Unified Retriever Getter
+async def get_unified_retriever(video_id: str, top_k: int):
+    embeddings = GoogleGenerativeAIEmbeddings(model="text-embedding-004")
+    client = chromadb.PersistentClient(path="./chroma_db")
+    vector_store = Chroma(
+        client=client,
+        collection_name="youtube_chatbot",
+        embedding_function=embeddings
+    )
+
+    # Stream A: Transcripts (Parent-Child)
+    transcript_retriever = ManualParentChildRetriever(
+        vectorstore=vector_store,
+        docstore=global_docstore,
+        video_id=video_id,
+        top_k=top_k
+    )
+
+    # Stream B: Others (Frames, Comments, Chapters)
+    other_retriever = vector_store.as_retriever(
+        search_kwargs={
+            "k": top_k // 2,
+            "filter": {"$and": [
+                {"video_id": {"$eq": video_id}},
+                {"type": {"$in": ["frame", "comment", "chapter"]}}
+            ]}
+        }
+    )
+
+    # Combine using the Manual Ensemble
+    return ManualEnsembleRetriever(
+        retrievers=[transcript_retriever, other_retriever],
+        weights=[0.7, 0.3]
+    )
+
+# 5. Ingestion Endpoint
 class VideoRequest(BaseModel):
     video_id: str
     interval_seconds: int = 30
@@ -71,7 +140,7 @@ async def background_frame_processing(video_id: str):
         logger.error(f"Background frame processing failed for {video_id}: {e}")
         return None
 
-@router.post('/ingestion/transcript')
+@router.post('/ingestion')
 async def ingestion(request: TranscriptRequest):
     try:
         logger.info(f"Processing transcript for URL: {request.url}")
@@ -125,102 +194,33 @@ async def check_frame_status(video_id: str):
     else:
         return {"status": "not_found"}
 
-async def formatter(documents):
-    return "\n\n".join(doc.page_content for doc in documents)
+@router.get('/retriever')
+async def retriever_endpoint(request: RetrieverRequest):
+    unified_retriever = await get_unified_retriever(request.video_id, request.top_k)
+    
+    llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.0)
 
-
-# Create a custom parent-child retriever function
-async def get_parent_child_retriever(video_id: str, top_k: int = 10):
-    
-    # Initialize components
-    embeddings = GoogleGenerativeAIEmbeddings(model="text-embedding-004", google_api_key=os.getenv("GOOGLE_API_KEY"))
-    llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=os.getenv("GOOGLE_API_KEY"), temperature=0.0)
-    
-    # Vector store for children
-    vector_store = Chroma(persist_directory="./chroma_db", embedding_function=embeddings)
-    
-    # Document store for parents (you'll need to implement this in TranscriptProcessor)
-    docstore = InMemoryStore()
-    # Use the same persistent store as the processor
-    fs = LocalFileStore("./docstore_cache")
-    docstore = EncoderBackedStore(
-        store=fs,
-        key_encoder_key_func=lambda x: x,
-        value_serializer=dumps,
-        value_deserializer=loads
-    )
-    
-    # Parent-child retriever
-    parent_retriever = ParentDocumentRetriever(
-        vectorstore=vector_store,
-        docstore=docstore,
-        child_splitter=None,  # Already split
-        search_kwargs={"k": top_k * 2, "filter": {"video_id": video_id, "type": "transcript_child"}}
-    )
-    
-    # Multi-query for better recall
-    mq_retriever = MultiQueryRetriever.from_llm(
-        retriever=parent_retriever,
-        llm=llm
-    )
-    
-    # Re-ranking with contextual compression
-    compressor = LLMChainExtractor.from_llm(llm)
-    reranked_retriever = ContextualCompressionRetriever(
-        base_compressor=compressor,
-        base_retriever=mq_retriever
-    )
-    
-    return reranked_retriever
-    return reranked_retriever, llm
-
-# Update the retriever endpoint
-@router.get('/retreiver')
-async def retreiver(request: RetrieverRequest):
-    logger.info("Fetching the result for the retriever")
-    query = request.query.strip()
-    video_id = request.video_id
-    top_k = request.top_k
-
-    # Get parent-child retriever with re-ranking
-    retriever = await get_parent_child_retriever(video_id, top_k)
-    retriever, llm = await get_parent_child_retriever(video_id, top_k)
-    
-    # Enhanced prompt for multi-modal content
     prompt = PromptTemplate.from_template(
-        """You are a helpful assistant that answers questions about videos. 
-        Use the following pieces of context from the video transcript, comments, chapters, and visual content.
-        
+        """You are a professional YouTube analyst. Answer based ONLY on the context.
+        If the answer comes from a visual frame, describe it. If it's a comment, mention the community's view.
+
         Context:
         {context}
-        
+
         Question: {question}
-        
-        Provide a comprehensive answer using all available information. If you reference specific timestamps or chapters, mention them.
-        
-        Helpful Answer:"""
+        Answer:"""
     )
+
     reorder = LongContextReorder()
-
-    # Create chain with re-ranking
-    parallel_chain = RunnableParallel({
-        "context": retriever | RunnableLambda(lambda docs: reorder.transform_documents(docs)) | RunnableLambda(formatter),
-        "question": RunnablePassthrough()
-    })
-
-    # Add document reordering for better context
     chain = (
-        parallel_chain 
-        | prompt 
-        | llm 
+        RunnableParallel({
+            "context": unified_retriever | RunnableLambda(reorder.transform_documents) | RunnableLambda(formatter),
+            "question": RunnablePassthrough()
+        })
+        | prompt
+        | llm
         | StrOutputParser()
     )
 
-    result = await chain.ainvoke(query)
-    return result
-
-
-if __name__ == "__main__":
-    res =summarize_frames("./frames/7sLfLeXDy1g/frame_30s.jpg")
-    print(res)
-
+    return await chain.ainvoke(request.query)
+    
