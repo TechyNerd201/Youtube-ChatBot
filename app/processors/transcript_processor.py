@@ -3,6 +3,7 @@ import sys
 import os
 import logging
 import uuid
+import chromadb
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from app.storage import global_docstore # IMPORT THE SAME STORE
 from .base_processor import BaseProcessor
@@ -11,6 +12,7 @@ from youtube_transcript_api import YouTubeTranscriptApi
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
 from langchain_core.stores import InMemoryStore
+from langsmith import traceable
 
 from app.MetadataService import create_chunk_metadata, create_prefix_content
 
@@ -25,6 +27,7 @@ class TranscriptProcessor(BaseProcessor):
         self.docstore = global_docstore  # Store parent documents
 
 
+    @traceable(name="extract_transcript_data")
     def extract_data(self):
         """Extract transcript from YouTube video"""
         try:
@@ -39,76 +42,62 @@ class TranscriptProcessor(BaseProcessor):
             logger.error(f"Error extracting transcript: {e}")
             raise Exception(f"Error extracting transcript: {e}")
 
-    def process_transcript_to_parent_child(self, raw_data, parent_chunk_size_sentences=5):
-        """Create parent-child document structure based on semantic chunking (groups of sentences)."""
+    @traceable(name="create_parent_child_chunks")
+    def process_transcript_to_parent_child(self, raw_data, parent_chunk_seconds=30):
+        """Create parent-child document structure based on time-based chunking with sentence boundaries."""
         parents = []
         children = []
 
-        # 1. Group raw transcript entries into sentences
-        sentences = []
-        current_sentence = ""
-        sentence_start_time = 0
-        current_segments = []
-
+        # Group transcript entries by time intervals
+        current_parent_segments = []
+        parent_start_time = 0
+        
         for entry in raw_data:
             text = entry['text'].strip()
             if not text:
                 continue
-
-            if not current_segments:
-                sentence_start_time = entry['start']
+                
+            # Start new parent if this is the first segment
+            if not current_parent_segments:
+                parent_start_time = entry['start']
             
-            current_sentence += " " + text
-            current_segments.append(entry)
-
-            if text.endswith(('.', '?', '!')):
-                sentence_end_time = entry['start'] + entry.get('duration', 0)
-                sentences.append({
-                    "text": current_sentence.strip(),
-                    "start": sentence_start_time,
-                    "end": sentence_end_time,
-                    "segments": current_segments
-                })
-                current_sentence = ""
-                current_segments = []
-        
-        # Add any remaining text as the last sentence
-        if current_segments:
-            sentence_end_time = current_segments[-1]['start'] + current_segments[-1].get('duration', 0)
-            sentences.append({
-                "text": current_sentence.strip(),
-                "start": sentence_start_time,
-                "end": sentence_end_time,
-                "segments": current_segments
-            })
-
-        # 2. Group sentences into parent chunks
-        sentence_groups = [
-            sentences[i:i + parent_chunk_size_sentences] 
-            for i in range(0, len(sentences), parent_chunk_size_sentences)
-        ]
-
-        for group in sentence_groups:
-            if not group:
-                continue
-
-            parent_id = str(uuid.uuid4())
-            parent_text = " ".join([s['text'] for s in group])
-            parent_start = group[0]['start']
-            parent_end = group[-1]['end']
+            current_parent_segments.append(entry)
             
-            parent_metadata = create_chunk_metadata(
-                self.video_id, "transcript_parent", 
-                timestamp=parent_start,
-                parent_id=parent_id,
-                duration=parent_end - parent_start
-            )
-            parent_content = create_prefix_content(self.video_id, parent_text)
-            parents.append(Document(page_content=parent_content, metadata=parent_metadata))
-
-            # 3. Create children from the original segments within the parent group
-            for sentence in group:
-                for segment in sentence['segments']:
+            # Check if we should create a parent chunk (after 30 seconds, find sentence end)
+            if entry['start'] - parent_start_time >= parent_chunk_seconds:
+                # Look for sentence ending in current segments (search backwards)
+                sentence_end_found = False
+                for i in range(len(current_parent_segments)-1, -1, -1):
+                    if current_parent_segments[i]['text'].strip().endswith(('.', '?', '!')):
+                        # Found sentence end, split here
+                        parent_segments = current_parent_segments[:i+1]
+                        remaining_segments = current_parent_segments[i+1:]
+                        sentence_end_found = True
+                        break
+                
+                # If no sentence end found, use all current segments
+                if not sentence_end_found:
+                    parent_segments = current_parent_segments
+                    remaining_segments = []
+                
+                # Create unique parent ID for this chunk
+                parent_id = str(uuid.uuid4())
+                
+                # Create parent document
+                parent_text = " ".join([seg['text'] for seg in parent_segments])
+                parent_end_time = parent_segments[-1]['start'] + parent_segments[-1].get('duration', 0)
+                
+                parent_metadata = create_chunk_metadata(
+                    self.video_id, "transcript_parent", 
+                    timestamp=parent_start_time,
+                    parent_id=parent_id,
+                    duration=parent_end_time - parent_start_time
+                )
+                parent_content = create_prefix_content(self.video_id, parent_text)
+                parents.append(Document(page_content=parent_content, metadata=parent_metadata))
+                
+                # Create children from segments in this parent
+                for segment in parent_segments:
                     child_metadata = create_chunk_metadata(
                         self.video_id, "transcript_child",
                         timestamp=segment['start'],
@@ -117,20 +106,65 @@ class TranscriptProcessor(BaseProcessor):
                     )
                     child_content = create_prefix_content(self.video_id, segment['text'])
                     children.append(Document(page_content=child_content, metadata=child_metadata))
+                
+                # Reset for next parent with remaining segments
+                current_parent_segments = remaining_segments
+        
+        # Handle remaining segments
+        if current_parent_segments:
+            parent_id = str(uuid.uuid4())  # New unique ID for final parent
+            parent_text = " ".join([seg['text'] for seg in current_parent_segments])
+            parent_end_time = current_parent_segments[-1]['start'] + current_parent_segments[-1].get('duration', 0)
+            
+            parent_metadata = create_chunk_metadata(
+                self.video_id, "transcript_parent", 
+                timestamp=parent_start_time,
+                parent_id=parent_id,
+                duration=parent_end_time - parent_start_time
+            )
+            parent_content = create_prefix_content(self.video_id, parent_text)
+            parents.append(Document(page_content=parent_content, metadata=parent_metadata))
+            
+            # Create children from remaining segments
+            for segment in current_parent_segments:
+                child_metadata = create_chunk_metadata(
+                    self.video_id, "transcript_child",
+                    timestamp=segment['start'],
+                    parent_id=parent_id,
+                    duration=segment.get('duration', 0)
+                )
+                child_content = create_prefix_content(self.video_id, segment['text'])
+                children.append(Document(page_content=child_content, metadata=child_metadata))
 
         return parents, children
 
+    @traceable(name="store_parent_child_documents")
     def store_parent_child_documents(self, parents, children):
         try:
-            # 1. Store the full 'Parent' text in RAM
-            # metadata must have 'parent_id' matching what is in child chunks
-            kv_pairs = [(p.metadata['parent_id'], p) for p in parents]
-            self.docstore.mset(kv_pairs)
-
-            # 2. Store 'Child' chunks in ChromaDB
+            client = chromadb.PersistentClient(path="./chroma_db")
+            
+            # 1. Store parents WITHOUT embeddings (just metadata storage)
+            parent_collection = client.get_or_create_collection(
+                name="youtube_parents_noembeds",
+                metadata={"hnsw:space": "cosine"}
+            )
+            
+            # Store parents as raw documents with IDs
+            parent_ids = [p.metadata['parent_id'] for p in parents]
+            parent_documents = [p.page_content for p in parents]
+            parent_metadatas = [p.metadata for p in parents]
+            
+            parent_collection.add(
+                ids=parent_ids,
+                documents=parent_documents,
+                metadatas=parent_metadatas
+            )
+            
+            # 2. Store children WITH embeddings (for search)
             vector_store = Chroma(
+                client=client,
+                collection_name="youtube_chatbot",
                 embedding_function=self.embedder,
-                persist_directory="./chroma_db"
             )
             vector_store.add_documents(children)
             
